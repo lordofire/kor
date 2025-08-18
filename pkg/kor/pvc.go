@@ -8,6 +8,7 @@ import (
 	"os"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/oidc"
 
@@ -15,7 +16,7 @@ import (
 	"github.com/yonahd/kor/pkg/filters"
 )
 
-func retrieveUsedPvcs(clientset kubernetes.Interface, namespace string) ([]string, error) {
+func retrieveUsedPvcsFromPods(clientset kubernetes.Interface, namespace string) ([]string, error) {
 	pods, err := clientset.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
 		fmt.Printf("Failed to list Pods: %v\n", err)
@@ -38,7 +39,15 @@ func retrieveUsedPvcs(clientset kubernetes.Interface, namespace string) ([]strin
 	return usedPvcs, err
 }
 
-func processNamespacePvcs(clientset kubernetes.Interface, namespace string, filterOpts *filters.Options, opts common.Opts) ([]ResourceInfo, error) {
+func retrieveUsedPvcsFromArgoWorkflowTemplates(clientset kubernetes.Interface, dynamicClient dynamic.Interface, namespace string) ([]string, error) {
+	refs, err := ValidateResourceReferencesFromArgoWorkflowTemplates(clientset, dynamicClient, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return refs.PVCs, nil
+}
+
+func processNamespacePvcs(clientset kubernetes.Interface, dynamicClient dynamic.Interface, namespace string, filterOpts *filters.Options, opts common.Opts) ([]ResourceInfo, error) {
 	pvcs, err := clientset.CoreV1().PersistentVolumeClaims(namespace).List(context.TODO(), metav1.ListOptions{LabelSelector: filterOpts.IncludeLabels})
 	if err != nil {
 		return nil, err
@@ -64,13 +73,24 @@ func processNamespacePvcs(clientset kubernetes.Interface, namespace string, filt
 		pvcNames = append(pvcNames, pvc.Name)
 	}
 
-	usedPvcs, err := retrieveUsedPvcs(clientset, namespace)
+	// Retrieve PVCs referenced by Pods
+	podPvcs, err := retrieveUsedPvcsFromPods(clientset, namespace)
 	if err != nil {
 		return nil, err
 	}
 
+	// Retrieve PVCs referenced by Argo WorkflowTemplates
+	argoPvcs, err := retrieveUsedPvcsFromArgoWorkflowTemplates(clientset, dynamicClient, namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	// Combine all used PVCs
+	allUsedPvcs := append(podPvcs, argoPvcs...)
+	allUsedPvcs = RemoveDuplicatesAndSort(allUsedPvcs)
+
 	var diff []ResourceInfo
-	for _, name := range CalculateResourceDifference(usedPvcs, pvcNames) {
+	for _, name := range CalculateResourceDifference(allUsedPvcs, pvcNames) {
 		reason := "PVC is not in use"
 		diff = append(diff, ResourceInfo{Name: name, Reason: reason})
 	}
@@ -88,10 +108,10 @@ func processNamespacePvcs(clientset kubernetes.Interface, namespace string, filt
 	return diff, nil
 }
 
-func GetUnusedPvcs(filterOpts *filters.Options, clientset kubernetes.Interface, outputFormat string, opts common.Opts) (string, error) {
+func GetUnusedPvcs(filterOpts *filters.Options, clientset kubernetes.Interface, dynamicClient dynamic.Interface, outputFormat string, opts common.Opts) (string, error) {
 	resources := make(map[string]map[string][]ResourceInfo)
 	for _, namespace := range filterOpts.Namespaces(clientset) {
-		diff, err := processNamespacePvcs(clientset, namespace, filterOpts, opts)
+		diff, err := processNamespacePvcs(clientset, dynamicClient, namespace, filterOpts, opts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to process namespace %s: %v\n", namespace, err)
 			continue
